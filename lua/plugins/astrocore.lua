@@ -40,6 +40,11 @@ return {
       highlighturl = true, -- highlight URLs at start
       notifications = true, -- enable notifications at start
     },
+    treesitter = {
+      -- The markdown treesitter indentexpr overrides the `formatlistpat` hanging
+      -- indent, so wrapped list items lose their indentation on `gq`.
+      indent = function(lang) return lang ~= "markdown" end,
+    },
     -- Diagnostics configuration (for vim.diagnostics.config({...})) when diagnostics are on
     diagnostics = {
       virtual_text = true,
