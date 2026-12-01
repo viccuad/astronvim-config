@@ -3,29 +3,45 @@
 -- and opencode loads last, so it overwrites the shared octo sub-keys.
 --
 -- The astrocommunity pack targets opencode.nvim v1. On the main branch (v2),
--- prompts go to the most recently updated session for the Neovim cwd, not to
--- the TUI that is open. The TUI toggle opens that same session, so the answers
--- of <Leader>oa show in it.
+-- prompts go to the most recently updated session for the Neovim cwd only.
+-- OpenCode TUIs run outside Neovim, often in a parent directory of the cwd,
+-- and the server does not report which session each TUI shows.
 --
--- opencode.nvim has no option to target a session in another directory, so
--- this file wraps Server.resolve_session and Context.format. A session that
--- you choose is pinned for the cwd. Context paths become relative to the
--- directory of that session, because the agent resolves them there.
+-- This file wraps Server.resolve_session. Prompts go to the most recently
+-- updated session in the cwd or in a parent directory of the cwd. A session
+-- that you choose is pinned for the cwd. Context.format sends absolute paths,
+-- because the agent resolves relative paths against the session directory,
+-- which is not known when the context renders.
 
 ---@type table<string, opencode.server.Session>
 local pinned = {}
 
----@type snacks.win?
-local tui
-
----@param cmd string[]
----@param cwd? string
-local function open_tui(cmd, cwd)
-  tui = require("snacks.terminal").open(cmd, { cwd = cwd, win = { position = "right", enter = false } })
+---@param server opencode.server.Server
+---@return Promise<opencode.server.Session?>
+local function latest_session(server)
+  local Promise = require "opencode.promise"
+  local cwd = vim.fn.getcwd()
+  local dirs = { cwd }
+  for dir in vim.fs.parents(cwd) do
+    table.insert(dirs, dir)
+  end
+  local requests = {}
+  for _, dir in ipairs(dirs) do
+    local path = "/api/session?order=desc&parentID=null&archived=false&limit=1&directory=" .. vim.uri_encode(dir)
+    table.insert(requests, server:request(path, "GET"))
+  end
+  return Promise.all(requests):next(function(responses)
+    local latest
+    for _, response in ipairs(responses) do
+      local session = response and response.data and response.data[1]
+      if session and (not latest or session.time.updated > latest.time.updated) then latest = session end
+    end
+    return Promise.resolve(latest)
+  end)
 end
 
 ---@param server opencode.server.Server
----@return Promise<opencode.server.Session?> session `nil` to follow the latest session in the cwd.
+---@return Promise<opencode.server.Session?> session `nil` to follow the latest session.
 local function choose_session(server)
   local Promise = require "opencode.promise"
   local cwd = vim.fn.getcwd()
@@ -39,7 +55,7 @@ local function choose_session(server)
       return require("opencode.promise.ui").select(items, {
         prompt = "OpenCode session: ",
         format_item = function(item)
-          if item.follow then return "Latest session in " .. vim.fn.fnamemodify(cwd, ":~") end
+          if item.follow then return "Latest session in " .. vim.fn.fnamemodify(cwd, ":~") .. " or a parent" end
           return item.title .. "  " .. vim.fn.fnamemodify(item.location.directory, ":~")
         end,
       })
@@ -55,7 +71,7 @@ local function select_session()
     .get()
     :next(choose_session)
     :next(function(session)
-      local target = session and session.title or "latest session in the cwd"
+      local target = session and session.title or "latest session in the cwd or a parent"
       vim.notify("OpenCode targets " .. target, vim.log.levels.INFO, { title = "opencode" })
     end)
     :catch(function(err)
@@ -66,40 +82,21 @@ end
 local function patch_plugin()
   local Promise = require "opencode.promise"
   local Server = require "opencode.server"
-  local resolve_session = Server.resolve_session
   Server.resolve_session = function(self)
     local session = pinned[vim.fn.getcwd()]
     if session then return Promise.resolve(session) end
-    return resolve_session(self):catch(function(err)
-      if not err then return Promise.reject() end
-      return choose_session(self):next(
-        function(chosen) return chosen and Promise.resolve(chosen) or Promise.reject(err) end
-      )
+    return latest_session(self):next(function(latest)
+      if latest then return Promise.resolve(latest) end
+      return choose_session(self):next(function(chosen)
+        if chosen then return Promise.resolve(chosen) end
+        return Promise.reject("No OpenCode session found for `" .. vim.fn.getcwd() .. "` or its parents.")
+      end)
     end)
   end
 
   local Context = require "opencode.context"
   local format = Context.format
-  Context.format = function(opts)
-    local session = pinned[vim.fn.getcwd()]
-    if session and opts.rel then opts = vim.tbl_extend("force", opts, { rel = session.location.directory }) end
-    return format(opts)
-  end
-end
-
-local function toggle_tui()
-  if tui and tui:buf_valid() then
-    tui:toggle()
-    return
-  end
-  require("opencode.server.discovery")
-    .get()
-    :next(function(server) return server:resolve_session() end)
-    :next(function(session) open_tui({ "opencode", "--session", session.id }, session.location.directory) end)
-    :catch(function(err)
-      -- server.start can already have opened the TUI. A nil err is a cancelled picker.
-      if err and not (tui and tui:buf_valid()) then open_tui { "opencode" } end
-    end)
+  Context.format = function(opts) return format(vim.tbl_extend("force", opts, { rel = false })) end
 end
 
 return {
@@ -110,7 +107,7 @@ return {
     init = function()
       vim.g.opencode_opts = {
         server = {
-          start = function() open_tui { "opencode" } end,
+          start = false,
         },
       }
     end,
@@ -135,7 +132,6 @@ return {
       for _, suffix in ipairs { "", "a", "+", "s" } do
         maps.v[old .. suffix] = false
       end
-      maps.n[new .. "t"] = { toggle_tui, desc = "Toggle TUI on target session" }
       maps.n[new .. "c"] = { select_session, desc = "Choose target session" }
 
       -- These pack mappings call v1 APIs that v2 does not have: toggle(),
